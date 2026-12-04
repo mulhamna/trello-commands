@@ -137,7 +137,7 @@ enum Commands {
         #[arg(long)]
         cover: bool,
     },
-    /// List or delete attachments
+    /// List, download, or delete attachments
     #[command(subcommand)]
     Attachment(AttachmentCmd),
     /// Raw API request, e.g. `trelloc api GET /members/me/boards --query fields=name`

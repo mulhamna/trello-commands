@@ -17,10 +17,10 @@ pub use card::{board_cards_url, MAX_PAGES, PAGE_SIZE};
 pub use comment::{COMMENT_PAGE_SIZE, MAX_ACTION_PAGE};
 pub use field::{field_clear_body, field_value_body, is_clear};
 
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
 
 use reqwest::{
-    header::{HeaderMap, HeaderValue, AUTHORIZATION},
+    header::{HeaderMap, HeaderValue, AUTHORIZATION, LOCATION},
     Method, RequestBuilder, StatusCode,
 };
 use serde::de::DeserializeOwned;
@@ -90,6 +90,7 @@ pub(crate) enum Body {
 #[derive(Clone)]
 pub struct TrelloClient {
     http: reqwest::Client,
+    timeout: Duration,
     base: String,
     timezone: Option<String>,
     limiter: Arc<RateLimiter>,
@@ -114,18 +115,40 @@ pub fn auth_header(key: &str, token: &str) -> Result<HeaderValue> {
     Ok(value)
 }
 
+fn http_builder(timeout: Duration, https_only: bool) -> reqwest::ClientBuilder {
+    reqwest::Client::builder()
+        .referer(false) // Signed storage URLs must not leak through referrers.
+        .https_only(https_only)
+        // Keep original bytes even if a downstream crate enables decompression.
+        .no_gzip()
+        .no_brotli()
+        .no_deflate()
+        .no_zstd()
+        .timeout(timeout)
+        .user_agent(concat!("trelloc/", env!("CARGO_PKG_VERSION")))
+}
+
 impl TrelloClient {
     pub fn new(cfg: &TrelloConfig) -> Result<Self> {
         let (key, token) = cfg.credentials()?;
+        let base = reqwest::Url::parse(&cfg.base_url)
+            .map_err(|_| TrelloError::Config("invalid Trello base URL".into()))?;
         let mut headers = HeaderMap::new();
         headers.insert(AUTHORIZATION, auth_header(key, token)?);
-        let http = reqwest::Client::builder()
+        let timeout = Duration::from_secs(cfg.timeout_secs);
+        let http = http_builder(timeout, base.scheme() == "https")
             .default_headers(headers)
-            .timeout(std::time::Duration::from_secs(cfg.timeout_secs))
-            .user_agent(concat!("trelloc/", env!("CARGO_PKG_VERSION")))
+            .redirect(reqwest::redirect::Policy::custom(|attempt| {
+                if attempt.url().origin() != attempt.previous()[0].origin() {
+                    attempt.stop()
+                } else {
+                    reqwest::redirect::Policy::default().redirect(attempt)
+                }
+            }))
             .build()?;
         Ok(Self {
             http,
+            timeout,
             base: cfg.base_url.trim_end_matches('/').to_string(),
             timezone: cfg.timezone.clone(),
             limiter: Arc::new(RateLimiter::default()),
@@ -215,13 +238,33 @@ impl TrelloClient {
         q: &Query,
         body: Option<&Body>,
     ) -> Result<Value> {
+        let text = self
+            .send_response(method, path, q, body)
+            .await?
+            .text()
+            .await?;
+        if text.trim().is_empty() {
+            return Ok(Value::Null);
+        }
+        Ok(serde_json::from_str(&text)?)
+    }
+
+    /// Shared authentication, pacing, retry and error handling. Leave successful
+    /// bodies unread so callers can decode JSON or stream original file bytes.
+    async fn send_response(
+        &self,
+        method: Method,
+        path: &str,
+        q: &Query,
+        body: Option<&Body>,
+    ) -> Result<reqwest::Response> {
         let route = RouteClass::for_path(path);
         let mut attempt = 0;
         loop {
             self.limiter.acquire(route).await;
             let resp = self.build(&method, path, q, body).send().await?;
-            let status = resp.status();
             self.limiter.observe(resp.headers());
+            let status = resp.status();
             tracing::debug!(
                 %method,
                 path,
@@ -229,6 +272,12 @@ impl TrelloClient {
                 remaining = ?self.limiter.remaining(),
                 "trello request"
             );
+            if status.is_success() {
+                return Ok(resp);
+            }
+            if status.is_redirection() {
+                return self.follow_redirect(method, resp).await;
+            }
             let text = resp.text().await?;
 
             if status == StatusCode::TOO_MANY_REQUESTS {
@@ -244,14 +293,47 @@ impl TrelloClient {
                 continue;
             }
 
-            if status.is_success() {
-                if text.trim().is_empty() {
-                    return Ok(Value::Null);
-                }
-                return Ok(serde_json::from_str(&text)?);
-            }
             return Err(parse_error(status.as_u16(), &text));
         }
+    }
+
+    /// The authenticated client follows same-origin redirects itself. Other
+    /// origins get a separate client: no credentials or shared rate limits.
+    async fn follow_redirect(
+        &self,
+        method: Method,
+        resp: reqwest::Response,
+    ) -> Result<reqwest::Response> {
+        let target = resp
+            .headers()
+            .get(LOCATION)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|location| resp.url().join(location).ok());
+        let url = match (method, resp.status().as_u16(), target) {
+            (Method::GET, 301..=303 | 307 | 308, Some(url)) => url,
+            (_, status, _) => {
+                return Err(TrelloError::Api {
+                    status,
+                    code: None,
+                    message: "cannot follow API redirect".into(),
+                })
+            }
+        };
+        // Both HTTP error bodies and transport error chains can echo signed URLs.
+        let resp = http_builder(self.timeout, resp.url().scheme() == "https")
+            .build()?
+            .get(url)
+            .send()
+            .await
+            .map_err(|_| std::io::Error::other("could not fetch redirected resource"))?;
+        if !resp.status().is_success() {
+            return Err(TrelloError::Api {
+                status: resp.status().as_u16(),
+                code: None,
+                message: "redirected request failed".into(),
+            });
+        }
+        Ok(resp)
     }
 
     /// Escape hatch for `trelloc api` / `trello_api_request`. `path` is

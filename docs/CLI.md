@@ -160,8 +160,11 @@ trelloc field clear <card> <field> [--yes]
 
 trelloc attach <card> <file|url>… [--name <n>] [--cover]
 trelloc attachment list <card>
+trelloc attachment download <card> <attachment-id> --output <file>
 trelloc attachment delete <card> <attachment-id> [--yes]
 ```
+
+`attachment download` saves the original bytes of a Trello upload and refuses link attachments. It never overwrites an existing file, and `--output` only appears once the whole file has arrived.
 
 ## bulk (P4)
 
