@@ -196,6 +196,8 @@ Comment text is Markdown; `@username` mentions notify. Long comments: trelloc se
 | Check / uncheck / rename item | `PUT /1/cards/{id}/checkItem/{idCheckItem}` (`state` = `complete`/`incomplete`, `name`, `idChecklist`, `pos`, `due`, `idMember`) |
 | Delete item | `DELETE /1/checklists/{id}/checkItems/{idCheckItem}` |
 | Attachments | `GET /1/cards/{id}/attachments` |
+| Attachment metadata | `GET /1/cards/{id}/attachments/{idAttachment}` |
+| Download original upload | `GET /1/cards/{id}/attachments/{idAttachment}/download/{fileName}` |
 | Upload file | `POST /1/cards/{id}/attachments` multipart field `file`, optional `name` (≤ 256), `mimeType`, `setCover` |
 | Attach URL | `POST /1/cards/{id}/attachments?url=…&name=…` |
 | Delete attachment | `DELETE /1/cards/{id}/attachments/{idAttachment}` |
@@ -204,6 +206,8 @@ Comment text is Markdown; `@username` mentions notify. Long comments: trelloc se
 | Set value | `PUT /1/cards/{idCard}/customField/{idField}/item` |
 | Create field | `POST /1/customFields` `{ idModel: boardId, modelType: "board", name, type, options?, pos }` |
 | Add dropdown option | `POST /1/customField/{id}/options` |
+
+Attachment downloads need the `Authorization` header ([announcement](https://community.developer.atlassian.com/t/update-authenticated-access-to-s3/43681)). Only `isUpload=true` attachments have a file. Build the URL from the percent-encoded `fileName`, not `name` (a user-editable display name). Follow redirects to storage without Trello credentials or a referrer, and report only the HTTP status on storage errors: the signed URL must not leak.
 
 Custom field value bodies:
 

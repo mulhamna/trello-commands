@@ -129,6 +129,8 @@ trelloc card move Roadmap#42 --to "Archive Board/Done"     # warns about labels/
 trelloc card copy Roadmap#42 --to "Q4/Backlog" --keep checklists,labels
 trelloc card done Roadmap#42
 trelloc attach Roadmap#42 ./screenshot.png https://example.com/spec
+trelloc attachment list Roadmap#42
+trelloc attachment download Roadmap#42 <attachment-id> --output ./screenshot.png
 trelloc card archive Roadmap#42         # reversible
 trelloc card delete Roadmap#42          # permanent; asks first, --yes to skip
 ```
@@ -179,7 +181,7 @@ trelloc api PUT /cards/Ab12Cd34 --data @body.json
 | `checklist …` | `list`, `add`, `delete`, `item add \| check \| uncheck \| rename \| delete` |
 | `label …` | `list`, `create`, `edit`, `delete` |
 | `field list \| set \| clear` | Custom fields with human values (Custom Fields Power-Up) |
-| `attach`, `attachment list \| delete` | Upload files or link URLs; manage attachments |
+| `attach`, `attachment list \| download \| delete` | Upload files or link URLs; save original uploads; manage attachments |
 | `standup`, `summary`, `activity` | Reports |
 | `api` | Raw `/1` request |
 | `config get \| set` | Profile settings |

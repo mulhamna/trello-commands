@@ -128,6 +128,14 @@ pub enum FieldCmd {
 pub enum AttachmentCmd {
     /// Attachments on a card
     List { card: String },
+    /// Save an original Trello upload to a new file
+    Download {
+        card: String,
+        attachment_id: String,
+        /// Destination file (must not already exist)
+        #[arg(short, long)]
+        output: std::path::PathBuf,
+    },
     /// Delete an attachment
     Delete { card: String, attachment_id: String },
 }
@@ -457,6 +465,18 @@ pub async fn attachment(ctx: &Ctx, cmd: AttachmentCmd) -> Result<()> {
                     ]
                 }),
             );
+        }
+        AttachmentCmd::Download {
+            card,
+            attachment_id,
+            output,
+        } => {
+            let bytes = ops::attachment_download(&r, &card, &attachment_id, &output).await?;
+            if ctx.json {
+                print_json(&json!({ "path": output.to_string_lossy(), "bytes": bytes }))?;
+            } else {
+                println!("Saved {bytes} bytes to {}", output.display());
+            }
         }
         AttachmentCmd::Delete {
             card,
