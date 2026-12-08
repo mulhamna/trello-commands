@@ -17,7 +17,12 @@ version = 2
 unmaintained = "workspace"
 # Advisory IDs to ignore (add with a comment justification).
 # Leave empty unless we genuinely want to silence a specific advisory.
-ignore = []
+ignore = [
+  # chrono / chrono-tz marked unmaintained with no fixed release. No known
+  # vulnerability; revisit when moving to jiff or time.
+  { id = "RUSTSEC-2026-0543", reason = "chrono unmaintained, no replacement release yet" },
+  { id = "RUSTSEC-2026-0555", reason = "chrono-tz unmaintained, no replacement release yet" },
+]
 
 [licenses]
 version = 2
