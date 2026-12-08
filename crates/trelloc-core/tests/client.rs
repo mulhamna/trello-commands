@@ -152,6 +152,35 @@ async fn raw_rejects_credentials_and_merges_query() {
 }
 
 #[tokio::test]
+async fn raw_requests_follow_cross_origin_redirects_without_credentials() {
+    let server = MockServer::start().await;
+    let other = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/cards"))
+        .respond_with(
+            ResponseTemplate::new(303)
+                .insert_header("location", format!("{}/created", other.uri())),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/created"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "id": "c1" })))
+        .expect(1)
+        .mount(&other)
+        .await;
+    let v = client(&server)
+        .raw("POST", "/cards", None, Some(json!({ "name": "x" })))
+        .await
+        .unwrap();
+    assert_eq!(v, json!({ "id": "c1" }));
+    for request in other.received_requests().await.unwrap() {
+        assert!(!request.headers.contains_key("authorization"));
+    }
+}
+
+#[tokio::test]
 async fn batch_chunks_by_ten_and_maps_items() {
     let server = MockServer::start().await;
     let urls: Vec<String> = (0..12).map(|i| format!("/boards/b{i}")).collect();

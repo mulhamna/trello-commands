@@ -331,6 +331,247 @@ async fn board_access_all_persists_to_selected_profile_noninteractively() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn attachment_download_uses_selected_profile_and_resolves_card_number() {
+    let server = MockServer::start().await;
+    let env = Env::new(Some(server.uri()));
+    let card = "6a0000000000000000000001";
+    let attachment = "6a0000000000000000000002";
+    let bytes = b"\0\xff\x80original file\r\n";
+    std::fs::write(
+        env.dir.path().join("config/config.toml"),
+        format!(
+            "current_profile = \"default\"\n[profiles.default]\napi_key = \"wrongkey\"\ntoken = \"wrongtoken\"\n\
+             [profiles.download]\napi_key = \"downloadkey\"\ntoken = \"downloadtoken\"\ndefault_board = \"{BOARD}\"\n"
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        env.dir.path().join("config/board-access.toml"),
+        format!(
+            "[profiles.default]\nSelected = []\n[profiles.download]\nSelected = [\"{BOARD}\"]\n"
+        ),
+    )
+    .unwrap();
+    for (route, body) in [
+        (
+            format!("/boards/{BOARD}/cards/all"),
+            json!([{"id": card, "idShort": 42}]),
+        ),
+        (
+            format!("/cards/{card}"),
+            json!({"id": card, "idBoard": BOARD}),
+        ),
+        (
+            format!("/cards/{card}/attachments/{attachment}"),
+            json!({
+                "fileName": "original", "isUpload": true, "bytes": bytes.len()
+            }),
+        ),
+    ] {
+        Mock::given(method("GET"))
+            .and(path(route))
+            .respond_with(ResponseTemplate::new(200).set_body_json(body))
+            .mount(&server)
+            .await;
+    }
+    Mock::given(method("GET"))
+        .and(path(format!(
+            "/cards/{card}/attachments/{attachment}/download/original"
+        )))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(bytes.to_vec()))
+        .mount(&server)
+        .await;
+    let args = [
+        "--profile",
+        "download",
+        "attachment",
+        "download",
+        "#42",
+        attachment,
+        "--output",
+        "original file.mp4",
+        "--json",
+        "--yes",
+    ];
+    let mut cmd = env.cmd(&args);
+    cmd.current_dir(env.dir.path());
+    let o = tokio::task::spawn_blocking(move || cmd.output().unwrap())
+        .await
+        .unwrap();
+    assert!(o.status.success(), "{}", stderr(&o));
+    let result: Value = serde_json::from_slice(&o.stdout).unwrap();
+    assert_eq!(result["path"], "original file.mp4");
+    assert_eq!(result["bytes"], bytes.len());
+    assert_eq!(
+        std::fs::read(env.dir.path().join("original file.mp4")).unwrap(),
+        bytes
+    );
+
+    // Even --yes cannot replace an existing output file.
+    let mut cmd = env.cmd(&args);
+    cmd.current_dir(env.dir.path());
+    let o = tokio::task::spawn_blocking(move || cmd.output().unwrap())
+        .await
+        .unwrap();
+    assert!(!o.status.success());
+    assert_eq!(
+        std::fs::read(env.dir.path().join("original file.mp4")).unwrap(),
+        bytes
+    );
+    for request in server.received_requests().await.unwrap() {
+        assert_eq!(
+            request.headers["authorization"],
+            r#"OAuth oauth_consumer_key="downloadkey", oauth_token="downloadtoken""#
+        );
+        assert!(!request.url.as_str().contains("downloadkey"));
+        assert!(!request.url.as_str().contains("downloadtoken"));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn storage_errors_keep_signed_urls_out_of_cli_diagnostics() {
+    let api = MockServer::start().await;
+    let storage = MockServer::start().await;
+    let env = Env::new(Some(api.uri()));
+    let route = "/cards/AbCd1234/attachments/attachment";
+    let signature = "example-storage-signature";
+    let url = format!("{}/file?signature={signature}", storage.uri());
+    // Bound but never listening: connections are refused, and nobody else can
+    // take the port during the test.
+    let closed = tokio::net::TcpSocket::new_v4().unwrap();
+    closed.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let refused = format!(
+        "http://{}/file?signature={signature}",
+        closed.local_addr().unwrap()
+    );
+    Mock::given(path(route))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "fileName": "original", "isUpload": true
+        })))
+        .mount(&api)
+        .await;
+    let output = env.dir.path().join("saved");
+    for (location, response, timeout_secs, context) in [
+        (
+            &url,
+            ResponseTemplate::new(429).set_body_json(json!({"message": url})),
+            "30",
+            "429",
+        ),
+        // A redirect loop makes the transport fail before returning a response.
+        (
+            &url,
+            ResponseTemplate::new(302).insert_header("location", url.as_str()),
+            "30",
+            "redirected resource",
+        ),
+        (
+            &url,
+            ResponseTemplate::new(200).set_delay(std::time::Duration::from_secs(10)),
+            "1",
+            "timed out",
+        ),
+        (
+            &refused,
+            ResponseTemplate::new(200),
+            "30",
+            "connection failed",
+        ),
+    ] {
+        let _redirect = Mock::given(path(format!("{route}/download/original")))
+            .respond_with(ResponseTemplate::new(302).insert_header("location", location.as_str()))
+            .expect(1) // One API request per command, even when storage returns 429.
+            .mount_as_scoped(&api)
+            .await;
+        let _response = Mock::given(path("/file"))
+            .respond_with(response)
+            .mount_as_scoped(&storage)
+            .await;
+        let mut cmd = env.cmd(&[
+            "attachment",
+            "download",
+            "AbCd1234",
+            "attachment",
+            "-o",
+            output.to_str().unwrap(),
+        ]);
+        cmd.env("TRELLO_TIMEOUT_SECS", timeout_secs);
+        let o = tokio::task::spawn_blocking(move || cmd.output().unwrap())
+            .await
+            .unwrap();
+        assert!(!o.status.success());
+        let error = stderr(&o);
+        assert!(error.contains(context), "{error}");
+        assert!(!error.contains(signature));
+        assert!(!output.exists());
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn attachment_download_rejects_cards_outside_the_profile_board_selection() {
+    let server = MockServer::start().await;
+    let env = Env::new(Some(server.uri()));
+    std::fs::write(
+        env.dir.path().join("config/board-access.toml"),
+        "[profiles.default]\nSelected = []\n",
+    )
+    .unwrap();
+    Mock::given(path("/cards/AbCd1234"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"idBoard": BOARD})))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let output = env.dir.path().join("saved");
+    let o = env
+        .run(&[
+            "attachment",
+            "download",
+            "https://trello.com/c/AbCd1234/example",
+            "attachment",
+            "-o",
+            output.to_str().unwrap(),
+        ])
+        .await;
+    assert!(!o.status.success());
+    assert!(!output.exists());
+    assert_eq!(server.received_requests().await.unwrap().len(), 1);
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn attachment_download_json_accepts_non_utf8_output_paths() {
+    use std::os::unix::ffi::OsStringExt;
+
+    let server = MockServer::start().await;
+    let env = Env::new(Some(server.uri()));
+    let route = "/cards/AbCd1234/attachments/attachment";
+    Mock::given(path(route))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "fileName": "original", "isUpload": true, "bytes": 4
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(path(format!("{route}/download/original")))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(b"file".to_vec()))
+        .mount(&server)
+        .await;
+    let output = env
+        .dir
+        .path()
+        .join(std::ffi::OsString::from_vec(b"file-\xff".to_vec()));
+    let mut cmd = env.cmd(&["attachment", "download", "AbCd1234", "attachment", "--json"]);
+    cmd.arg("--output").arg(&output);
+    let o = tokio::task::spawn_blocking(move || cmd.output().unwrap())
+        .await
+        .unwrap();
+    assert!(o.status.success(), "{}", stderr(&o));
+    assert_eq!(std::fs::read(&output).unwrap(), b"file");
+    let result: Value = serde_json::from_slice(&o.stdout).unwrap();
+    assert_eq!(result["path"], output.to_string_lossy().as_ref());
+    assert_eq!(result["bytes"], 4);
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn config_set_and_get() {
     let env = Env::new(None);
     let o = env
