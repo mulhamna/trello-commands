@@ -17,10 +17,11 @@ pub use card::{board_cards_url, MAX_PAGES, PAGE_SIZE};
 pub use comment::{COMMENT_PAGE_SIZE, MAX_ACTION_PAGE};
 pub use field::{field_clear_body, field_value_body, is_clear};
 
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
 
 use reqwest::{
-    header::{HeaderMap, HeaderValue, AUTHORIZATION},
+    header::{HeaderMap, HeaderValue, AUTHORIZATION, LOCATION},
+    redirect::Policy,
     Method, RequestBuilder, StatusCode,
 };
 use serde::de::DeserializeOwned;
@@ -90,6 +91,8 @@ pub(crate) enum Body {
 #[derive(Clone)]
 pub struct TrelloClient {
     http: reqwest::Client,
+    headers: HeaderMap,
+    timeout: Duration,
     base: String,
     timezone: Option<String>,
     limiter: Arc<RateLimiter>,
@@ -114,18 +117,38 @@ pub fn auth_header(key: &str, token: &str) -> Result<HeaderValue> {
     Ok(value)
 }
 
+const USER_AGENT: &str = concat!("trelloc/", env!("CARGO_PKG_VERSION"));
+
+/// File transfers have no total deadline: a slow download finishes while
+/// bytes keep arriving, and a stalled one fails after `timeout` of silence.
+fn transfer_builder(timeout: Duration) -> reqwest::ClientBuilder {
+    reqwest::Client::builder()
+        .referer(false) // Signed storage URLs must not leak through referrers.
+        // Keep original bytes even if a downstream crate enables decompression.
+        .no_gzip()
+        .no_brotli()
+        .no_deflate()
+        .no_zstd()
+        .connect_timeout(timeout)
+        .read_timeout(timeout)
+        .user_agent(USER_AGENT)
+}
+
 impl TrelloClient {
     pub fn new(cfg: &TrelloConfig) -> Result<Self> {
         let (key, token) = cfg.credentials()?;
         let mut headers = HeaderMap::new();
         headers.insert(AUTHORIZATION, auth_header(key, token)?);
+        let timeout = Duration::from_secs(cfg.timeout_secs);
         let http = reqwest::Client::builder()
-            .default_headers(headers)
-            .timeout(std::time::Duration::from_secs(cfg.timeout_secs))
-            .user_agent(concat!("trelloc/", env!("CARGO_PKG_VERSION")))
+            .default_headers(headers.clone())
+            .timeout(timeout)
+            .user_agent(USER_AGENT)
             .build()?;
         Ok(Self {
             http,
+            headers,
+            timeout,
             base: cfg.base_url.trim_end_matches('/').to_string(),
             timezone: cfg.timezone.clone(),
             limiter: Arc::new(RateLimiter::default()),
@@ -177,10 +200,15 @@ impl TrelloClient {
         Ok(serde_json::from_value(value)?)
     }
 
-    fn build(&self, method: &Method, path: &str, q: &Query, body: Option<&Body>) -> RequestBuilder {
-        let mut req = self
-            .http
-            .request(method.clone(), format!("{}{}", self.base, path));
+    fn build(
+        &self,
+        http: &reqwest::Client,
+        method: &Method,
+        path: &str,
+        q: &Query,
+        body: Option<&Body>,
+    ) -> RequestBuilder {
+        let mut req = http.request(method.clone(), format!("{}{}", self.base, path));
         if !q.pairs().is_empty() {
             req = req.query(q.pairs());
         }
@@ -215,11 +243,33 @@ impl TrelloClient {
         q: &Query,
         body: Option<&Body>,
     ) -> Result<Value> {
+        let resp = self.send_paced(&self.http, &method, path, q, body).await?;
+        let status = resp.status();
+        let text = resp.text().await?;
+        if !status.is_success() {
+            return Err(parse_error(status.as_u16(), &text));
+        }
+        if text.trim().is_empty() {
+            return Ok(Value::Null);
+        }
+        Ok(serde_json::from_str(&text)?)
+    }
+
+    /// Pacing, rate-limit tracking and 429 retries shared by every Trello
+    /// request. Returns the first other response with its body unread.
+    async fn send_paced(
+        &self,
+        http: &reqwest::Client,
+        method: &Method,
+        path: &str,
+        q: &Query,
+        body: Option<&Body>,
+    ) -> Result<reqwest::Response> {
         let route = RouteClass::for_path(path);
         let mut attempt = 0;
         loop {
             self.limiter.acquire(route).await;
-            let resp = self.build(&method, path, q, body).send().await?;
+            let resp = self.build(http, method, path, q, body).send().await?;
             let status = resp.status();
             self.limiter.observe(resp.headers());
             tracing::debug!(
@@ -229,29 +279,94 @@ impl TrelloClient {
                 remaining = ?self.limiter.remaining(),
                 "trello request"
             );
+            if status != StatusCode::TOO_MANY_REQUESTS {
+                return Ok(resp);
+            }
             let text = resp.text().await?;
-
-            if status == StatusCode::TOO_MANY_REQUESTS {
-                if attempt >= MAX_RETRIES {
-                    return Err(TrelloError::RateLimit {
-                        limit: limit_name(&text),
-                    });
-                }
-                attempt += 1;
-                let delay = self.limiter.backoff(attempt);
-                tracing::debug!(?delay, attempt, "429 from Trello; backing off");
-                tokio::time::sleep(delay).await;
-                continue;
+            if attempt >= MAX_RETRIES {
+                return Err(TrelloError::RateLimit {
+                    limit: limit_name(&text),
+                });
             }
-
-            if status.is_success() {
-                if text.trim().is_empty() {
-                    return Ok(Value::Null);
-                }
-                return Ok(serde_json::from_str(&text)?);
-            }
-            return Err(parse_error(status.as_u16(), &text));
+            attempt += 1;
+            let delay = self.limiter.backoff(attempt);
+            tracing::debug!(?delay, attempt, "429 from Trello; backing off");
+            tokio::time::sleep(delay).await;
         }
+    }
+
+    /// GET file bytes, which Trello serves directly or from signed storage.
+    /// Returns a successful response with its body unread for streaming.
+    pub(crate) async fn download(&self, path: &str) -> Result<reqwest::Response> {
+        // Same-origin redirects stay authenticated; other origins are left to
+        // `follow_redirect`.
+        let http = transfer_builder(self.timeout)
+            .default_headers(self.headers.clone())
+            .redirect(Policy::custom(|attempt| {
+                if attempt.url().origin() != attempt.previous()[0].origin() {
+                    attempt.stop()
+                } else {
+                    Policy::default().redirect(attempt)
+                }
+            }))
+            .build()?;
+        let resp = self
+            .send_paced(&http, &Method::GET, path, &Query::new(), None)
+            .await?;
+        let status = resp.status();
+        if status.is_success() {
+            return Ok(resp);
+        }
+        if status.is_redirection() {
+            return self.follow_redirect(resp).await;
+        }
+        Err(parse_error(status.as_u16(), &resp.text().await?))
+    }
+
+    /// Fetch a cross-origin download target with a separate client: no
+    /// credentials, referrer or shared rate limits.
+    async fn follow_redirect(&self, resp: reqwest::Response) -> Result<reqwest::Response> {
+        let target = resp
+            .headers()
+            .get(LOCATION)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|location| resp.url().join(location).ok());
+        let url = match (resp.status().as_u16(), target) {
+            (301..=303 | 307 | 308, Some(url)) => url,
+            (status, _) => {
+                return Err(TrelloError::Api {
+                    status,
+                    code: None,
+                    message: "cannot follow download redirect".into(),
+                })
+            }
+        };
+        // Both HTTP error bodies and transport error chains can echo signed
+        // URLs, so report only the status or the failure category.
+        let resp = transfer_builder(self.timeout)
+            .https_only(resp.url().scheme() == "https")
+            .build()?
+            .get(url)
+            .send()
+            .await
+            .map_err(|e| {
+                let cause = if e.is_timeout() {
+                    ": timed out"
+                } else if e.is_connect() {
+                    ": connection failed"
+                } else {
+                    ""
+                };
+                std::io::Error::other(format!("could not fetch redirected resource{cause}"))
+            })?;
+        if !resp.status().is_success() {
+            return Err(TrelloError::Api {
+                status: resp.status().as_u16(),
+                code: None,
+                message: "redirected request failed".into(),
+            });
+        }
+        Ok(resp)
     }
 
     /// Escape hatch for `trelloc api` / `trello_api_request`. `path` is

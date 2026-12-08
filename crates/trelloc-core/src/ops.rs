@@ -1371,6 +1371,19 @@ pub async fn attachment_list(r: &Resolver<'_>, card: &str) -> Result<Vec<Attachm
     r.client().attachments(&id).await
 }
 
+/// Resolve the card and enforce board access before saving an original upload.
+pub async fn attachment_download(
+    r: &Resolver<'_>,
+    card: &str,
+    attachment_id: &str,
+    output: &std::path::Path,
+) -> Result<u64> {
+    let id = r.card(card).await?;
+    r.client()
+        .download_attachment(&id, attachment_id.trim(), output)
+        .await
+}
+
 /// `target` is an http(s) URL or a local file path.
 pub async fn attachment_add(
     r: &Resolver<'_>,
