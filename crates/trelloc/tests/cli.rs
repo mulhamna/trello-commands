@@ -436,14 +436,14 @@ async fn storage_errors_keep_signed_urls_out_of_cli_diagnostics() {
     let route = "/cards/AbCd1234/attachments/attachment";
     let signature = "example-storage-signature";
     let url = format!("{}/file?signature={signature}", storage.uri());
-    // Bound but never listening: connections are refused, and nobody else can
-    // take the port during the test.
-    let closed = tokio::net::TcpSocket::new_v4().unwrap();
-    closed.bind("127.0.0.1:0".parse().unwrap()).unwrap();
-    let refused = format!(
-        "http://{}/file?signature={signature}",
-        closed.local_addr().unwrap()
-    );
+    // A released port refuses connections on every OS. A bound socket that
+    // never listens is refused on Linux but silently dropped on macOS, which
+    // turns the refusal into a timeout.
+    let closed = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap();
+    let refused = format!("http://{closed}/file?signature={signature}");
     Mock::given(path(route))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({
             "fileName": "original", "isUpload": true
@@ -537,7 +537,8 @@ async fn attachment_download_rejects_cards_outside_the_profile_board_selection()
     assert_eq!(server.received_requests().await.unwrap().len(), 1);
 }
 
-#[cfg(unix)]
+// macOS (APFS) rejects file names that are not valid UTF-8 with EILSEQ.
+#[cfg(target_os = "linux")]
 #[tokio::test(flavor = "multi_thread")]
 async fn attachment_download_json_accepts_non_utf8_output_paths() {
     use std::os::unix::ffi::OsStringExt;
