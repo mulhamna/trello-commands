@@ -129,6 +129,8 @@ trelloc card move Roadmap#42 --to "Archive Board/Done"     # warns about labels/
 trelloc card copy Roadmap#42 --to "Q4/Backlog" --keep checklists,labels
 trelloc card done Roadmap#42
 trelloc attach Roadmap#42 ./screenshot.png https://example.com/spec
+trelloc attachment list Roadmap#42
+trelloc attachment download Roadmap#42 <attachment-id> --output ./original.png
 trelloc card archive Roadmap#42         # reversible
 trelloc card delete Roadmap#42          # permanent; asks first, --yes to skip
 ```

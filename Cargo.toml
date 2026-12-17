@@ -26,6 +26,7 @@ inquire = "0.9"
 kurir = "=0.7.0"
 mime_guess = "2"
 open = "5"
+percent-encoding = "2"
 reqwest = { version = "0.12", default-features = false, features = ["json", "multipart", "rustls-tls", "rustls-tls-native-roots"] }
 rmcp = { version = "3.9.0", features = ["macros", "schemars", "server", "transport-io", "transport-streamable-http-server"] }
 schemars = "1"
