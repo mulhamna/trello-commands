@@ -2407,7 +2407,7 @@ dependencies = [
 
 [[package]]
 name = "trelloc"
-version = "1.3.0"
+version = "1.4.0"
 dependencies = [
  "anyhow",
  "chrono",
@@ -2433,7 +2433,7 @@ dependencies = [
 
 [[package]]
 name = "trelloc-core"
-version = "1.3.0"
+version = "1.4.0"
 dependencies = [
  "chrono",
  "chrono-tz",
@@ -2457,7 +2457,7 @@ dependencies = [
 
 [[package]]
 name = "trelloc-mcp"
-version = "1.3.0"
+version = "1.4.0"
 dependencies = [
  "anyhow",
  "axum",
