@@ -1,5 +1,19 @@
 # Changelog
 
+## [1.4.0](https://github.com/mulhamna/trello-commands/compare/v1.3.0...v1.4.0) (2026-12-17)
+
+
+### Features
+
+* **cli:** add attachment download ([e735906](https://github.com/mulhamna/trello-commands/commit/e735906eee683d958c41d92d3a4727bf5894b83a))
+* **cli:** add attachment download ([39ab896](https://github.com/mulhamna/trello-commands/commit/39ab896d3b1d5f6b7f35f48a34bcabc2cd41a4a2))
+
+
+### Bug Fixes
+
+* **deps:** bump serde_json to 1.0.157 for RUSTSEC advisories ([9e48e68](https://github.com/mulhamna/trello-commands/commit/9e48e68297ba9cf060f9aacb7416639fd0648f5f))
+* **deps:** resolve serde_json and chrono security advisories ([f69c72f](https://github.com/mulhamna/trello-commands/commit/f69c72f1b4ded9919d340785b8ea8d7f9c0a06dc))
+
 ## [1.3.0](https://github.com/mulhamna/trello-commands/compare/v1.2.0...v1.3.0) (2026-11-11)
 
 
